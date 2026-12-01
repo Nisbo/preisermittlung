@@ -54,7 +54,7 @@ GENERATED_PATH = Path(__file__).with_name("generated")
 PRICE_HISTORY_PATH = Path(__file__).with_name("price_history.jsonl")
 BACKUP_IMPORT_PATH = Path(__file__).with_name("tmp").joinpath("backup_imports")
 APP_NAME = "Preisermittlung"
-APP_VERSION = "0.1.65-dev"
+APP_VERSION = "0.1.66-dev"
 GITHUB_REPO_URL = "https://github.com/Nisbo/preisermittlung"
 SERVICE_NAME = os.environ.get("PREISERMITTLUNG_SERVICE", "preisermittlung")
 UPDATE_SERVICE_NAME = os.environ.get("PREISERMITTLUNG_UPDATE_SERVICE", f"{SERVICE_NAME}-update")
@@ -5164,7 +5164,7 @@ def render_page(config: Dict[str, Any], state: Dict[str, Any], error: Optional[s
     market_search_error = str(search.get("error") or "").strip() if show_market_results else ""
     show_markets_dialog = request.args.get("markets_dialog") == "1"
     show_categories_dialog = request.args.get("categories_dialog") == "1"
-    show_generic_dialog = request.args.get("generic_dialog") == "1"
+    generic_dialog_token = request.args.get("generic_dialog") or ""
     show_hit_dialog = request.args.get("hit_dialog") == "1"
     show_add_product_dialog = request.args.get("add_product") == "1"
     show_add_pdf_dialog = request.args.get("add_pdf") == "1"
@@ -5533,7 +5533,10 @@ def render_page(config: Dict[str, Any], state: Dict[str, Any], error: Optional[s
         if delete_category_group
         else ""
     )
-    generic_analysis = (state.get("generic_analysis") or {}) if show_generic_dialog else {}
+    generic_analysis = state.get("generic_analysis") or {}
+    show_generic_dialog = bool(generic_dialog_token and generic_analysis.get("token") == generic_dialog_token)
+    if not show_generic_dialog:
+        generic_analysis = {}
     hit_analysis = (state.get("hit_analysis") or {}) if show_hit_dialog else {}
     hit_candidate_rows = []
     for candidate in hit_analysis.get("candidates") or []:
@@ -5581,6 +5584,11 @@ def render_page(config: Dict[str, Any], state: Dict[str, Any], error: Optional[s
         + '</section></div>'
     )
     generic_candidates = generic_analysis.get("candidates") or []
+    generic_edit_id = str(generic_analysis.get("edit_id") or "")
+    generic_close_url = generic_edit_return_url(str(generic_analysis.get("return_to") or ""), generic_edit_id)
+    generic_token_input = f'<input type="hidden" name="analysis_token" value="{escape(generic_dialog_token)}">'
+    generic_select_label = "Übernehmen" if generic_edit_id else "Überwachen"
+    generic_select_icon = "refresh" if generic_edit_id else "plus"
     generic_mode = str(generic_analysis.get("requested_mode") or generic_analysis.get("source") or "http")
     generic_is_browser = generic_mode == "browser"
     generic_mode_label = "Erweitert (Playwright)" if generic_is_browser else "Einfach (HTTP)"
@@ -5598,8 +5606,10 @@ def render_page(config: Dict[str, Any], state: Dict[str, Any], error: Optional[s
         f'<input type="hidden" name="product_url" value="{escape(str(generic_analysis.get("url") or ""))}">'
         f'<input type="hidden" name="category_id" value="{escape(str(generic_analysis.get("category_id") or DEFAULT_CATEGORY_ID))}">'
         f'<input type="hidden" name="id" value="{escape(str(generic_analysis.get("requested_id") or ""))}">'
+        f'<input type="hidden" name="edit_id" value="{escape(generic_edit_id)}">'
+        f'<input type="hidden" name="return_to" value="{escape(str(generic_analysis.get("return_to") or ""))}">'
         f'<input type="hidden" name="prefer_browser" value="{generic_other_value}">'
-        f'<button type="submit">{icon("refresh")} {generic_other_label}</button>'
+        f'<button type="submit" data-busy-text="Preise werden gesucht...">{icon("refresh")} {generic_other_label}</button>'
         '</form>'
         if generic_analysis.get("url")
         else ""
@@ -5614,10 +5624,11 @@ def render_page(config: Dict[str, Any], state: Dict[str, Any], error: Optional[s
             f'<span class="small">{escape(str(candidate.get("context") or ""))}</span>'
             '</div>'
             '<form method="post" action="/generic/products">'
+            f'{generic_token_input}'
             f'<input type="hidden" name="candidate_index" value="{escape(str(candidate.get("index", 0)))}">'
             f'<input type="hidden" name="category_id" value="{escape(str(generic_analysis.get("category_id") or DEFAULT_CATEGORY_ID))}">'
             f'<input type="hidden" name="id" value="{escape(str(generic_analysis.get("requested_id") or ""))}">'
-            f'<button type="submit">{icon("plus")} Überwachen</button>'
+            f'<button type="submit">{icon(generic_select_icon)} {generic_select_label}</button>'
             '</form>'
             '</div>'
         )
@@ -5633,10 +5644,11 @@ def render_page(config: Dict[str, Any], state: Dict[str, Any], error: Optional[s
             top = max(0, min(100, (float(item.get("y") or 0) / screenshot_height) * 100))
             visual_marker_forms.append(
                 f'<form class="visual-price-marker" style="left: {left:.3f}%; top: {top:.3f}%;" method="post" action="/generic/products">'
+                f'{generic_token_input}'
                 f'<input type="hidden" name="candidate_index" value="{escape(str(item.get("candidate_index", 0)))}">'
                 f'<input type="hidden" name="category_id" value="{escape(str(generic_analysis.get("category_id") or DEFAULT_CATEGORY_ID))}">'
                 f'<input type="hidden" name="id" value="{escape(str(generic_analysis.get("requested_id") or ""))}">'
-                f'<button type="submit" title="Diesen Preis überwachen">{escape(str(item.get("price_text") or item.get("raw_text") or "Preis"))}</button>'
+                f'<button type="submit" title="Diesen Preis {generic_select_label.lower()}">{escape(str(item.get("price_text") or item.get("raw_text") or "Preis"))}</button>'
                 '</form>'
             )
         visual_note = (
@@ -5658,7 +5670,7 @@ def render_page(config: Dict[str, Any], state: Dict[str, Any], error: Optional[s
         '<div class="dialog-head">'
         '<div><h2>Preis auswählen</h2>'
         f'<div class="small">{escape(str(generic_analysis.get("title") or generic_analysis.get("url") or "Beliebige Webseite"))}</div></div>'
-        '<a class="button dialog-close" href="/" aria-label="Schließen">×</a>'
+        f'<a class="button dialog-close" href="{escape(generic_close_url)}" aria-label="Schließen">×</a>'
         '</div>'
         f'<div class="small">Methode: {escape(generic_mode_label)}. {escape(generic_mode_note)}</div>'
         f'<div class="actions" style="margin-top: 10px">{generic_switch_form}</div>'
@@ -5955,12 +5967,22 @@ def render_page(config: Dict[str, Any], state: Dict[str, Any], error: Optional[s
             if product_open_url
             else ""
         )
+        generic_edit_form = (
+            '<form method="post" action="/generic/analyze" style="margin-bottom: 12px">'
+            f'<input type="hidden" name="edit_id" value="{escape(str(product["id"]))}">'
+            f'<input type="hidden" name="return_to" value="{escape(list_url_with_updates({}))}">'
+            f'<button type="submit" data-busy-text="Preise werden gesucht...">{icon("refresh")} Preis neu auswählen</button>'
+            '</form>'
+            if provider == "generic" and product.get("product_url")
+            else ""
+        )
         move_dialogs.append(
             f'<div class="dialog-backdrop" id="{escape(move_dialog_id)}"{" open" if str(product.get("id")) == edit_product_id else ""}><section class="dialog">'
             '<div class="dialog-head">'
             f'<div><h2>Artikel bearbeiten</h2><div class="small">{product_name}</div>{product_url_html}</div>'
             '<button class="dialog-close" type="button" data-dialog-close aria-label="Schließen">×</button>'
             '</div>'
+            f'{generic_edit_form}'
             f'<form method="post" action="/products/{escape(product.get("id", ""))}/category">'
             f'<input type="hidden" name="return_to" value="{escape(request.full_path)}">'
             f'<div class="field"><label>Kategorie</label><select name="category_id">{move_options}</select></div>'
@@ -8892,6 +8914,18 @@ def confirm_pdf_product() -> Response:
     return redirect(url_for("index"))
 
 
+def generic_edit_return_url(return_to: str, product_id: str, *, reopen: bool = True) -> str:
+    if not product_id:
+        return url_for("index")
+    target = safe_local_redirect_target(return_to, url_for("index"))
+    target = local_url_with_queries(target, {
+        "generic_dialog": None,
+        "edit_product": product_id if reopen else None,
+        "mqtt_product": None,
+    })
+    return local_url_with_fragment(target, f"product-{product_id}")
+
+
 @app.post("/generic/analyze")
 def analyze_generic_product() -> Response:
     config = load_config()
@@ -8903,12 +8937,27 @@ def analyze_generic_product() -> Response:
         category_id = DEFAULT_CATEGORY_ID
     requested_id = request.form.get("id", "").strip()
     prefer_browser = request.form.get("prefer_browser") == "true"
+    edit_id = request.form.get("edit_id", "").strip()
+    return_to = safe_local_redirect_target(request.form.get("return_to", ""), url_for("index")) if edit_id else ""
+    if edit_id:
+        product = next((item for item in config.get("products", []) if item["id"] == edit_id), None)
+        if not product or product_provider(config, product) != "generic" or not product.get("product_url"):
+            set_notice("Generic-Artikel zur Preisauswahl wurde nicht gefunden.")
+            return redirect(url_for("index"))
+        product_url = product["product_url"]
+        if "prefer_browser" not in request.form:
+            source = (product.get("generic") or {}).get("source") or product.get("generic_source")
+            prefer_browser = str(source or "").lower() == "browser"
     try:
         analysis = generic_reader.analyze_generic_url(product_url, prefer_browser=prefer_browser)
     except Exception as exc:
         set_notice(f"Generic-Analyse fehlgeschlagen: {exc}")
-        return redirect(url_for("index"))
+        return redirect(generic_edit_return_url(return_to, edit_id))
 
+    token = uuid.uuid4().hex
+    analysis["token"] = token
+    analysis["edit_id"] = edit_id
+    analysis["return_to"] = return_to
     analysis["category_id"] = category_id
     analysis["requested_id"] = requested_id
     analysis["requested_mode"] = "browser" if prefer_browser else "http"
@@ -8923,7 +8972,10 @@ def analyze_generic_product() -> Response:
                 "checked_at": now_iso(),
             }
         save_state(state)
-    return redirect(url_for("index", generic_dialog=1))
+    target = return_to or url_for("index")
+    return redirect(local_url_with_queries(target, {
+        "generic_dialog": token, "edit_product": None, "mqtt_product": None,
+    }))
 
 
 @app.post("/generic/products")
@@ -8932,15 +8984,21 @@ def add_generic_product() -> Response:
     state = load_state()
     analysis = state.get("generic_analysis") or {}
     candidates = analysis.get("candidates") or []
-    if not analysis.get("url") or not candidates:
-        set_notice("Keine Generic-Analyse zum Speichern gefunden.")
+    token = request.form.get("analysis_token", "")
+    if not token or token != analysis.get("token") or not analysis.get("url") or not candidates:
+        set_notice("Diese Preisauswahl ist nicht mehr verfügbar. Bitte starte die Analyse erneut.")
         return redirect(url_for("index"))
 
+    edit_id = str(analysis.get("edit_id") or "")
+    edit_return_to = str(analysis.get("return_to") or "")
     try:
-        candidate_index = int(request.form.get("candidate_index", "0"))
+        candidate_index = int(request.form.get("candidate_index", ""))
     except ValueError:
-        candidate_index = 0
-    candidate = next((item for item in candidates if int(item.get("index") or 0) == candidate_index), candidates[0])
+        candidate_index = -1
+    candidate = next((item for item in candidates if int(item.get("index") or 0) == candidate_index), None)
+    if candidate is None:
+        set_notice("Der ausgewählte Preis ist nicht mehr verfügbar.")
+        return redirect(generic_edit_return_url(edit_return_to, edit_id))
     category_id = request.form.get("category_id") or analysis.get("category_id") or DEFAULT_CATEGORY_ID
     requested_id = request.form.get("id", "").strip() or analysis.get("requested_id", "")
     article_number = generic_reader.article_number_from_url(str(analysis["url"]))
@@ -8949,7 +9007,7 @@ def add_generic_product() -> Response:
     provider = "generic"
 
     products = config.setdefault("products", [])
-    if any(
+    if not edit_id and any(
         product.get("article_number") == article_number
         and product.get("market_id") == market_id
         and product_provider(config, product) == provider
@@ -8960,23 +9018,39 @@ def add_generic_product() -> Response:
         set_notice("Dieser Generic-Artikel ist bereits vorhanden.")
         return redirect(url_for("index"))
 
-    product_id = requested_id or product_id_from(article_number, title)
-    product_id = unique_product_id(products, product_id, article_number, market_id, provider)
-    product = {
-        "id": product_id,
-        "article_number": article_number,
-        "name": title,
-        "category_id": category_id,
-        "provider": provider,
-        "market_id": market_id,
-        "product_url": str(analysis["url"]),
+    if edit_id:
+        product = next((item for item in products if item["id"] == edit_id), None)
+        if (
+            not product
+            or product_provider(config, product) != provider
+            or generic_reader.normalize_generic_url(product.get("product_url") or "") != analysis["url"]
+        ):
+            set_notice("Der Artikel wurde geändert oder gelöscht. Bitte starte die Analyse erneut.")
+            return redirect(generic_edit_return_url(edit_return_to, edit_id))
+        product_id = edit_id
+        article_number = product.get("article_number") or article_number
+        title = product.get("name") or title
+        product.pop("generic", None)
+    else:
+        product_id = requested_id or product_id_from(article_number, title)
+        product_id = unique_product_id(products, product_id, article_number, market_id, provider)
+        product = {
+            "id": product_id,
+            "article_number": article_number,
+            "name": title,
+            "category_id": category_id,
+            "provider": provider,
+            "market_id": market_id,
+            "product_url": str(analysis["url"]),
+        }
+        if not mqtt_new_products_enabled(config):
+            product["mqtt_updates_enabled"] = "false"
+        products.append(product)
+    product.update({
         "generic_candidate_index": str(candidate_index),
         "generic_source": str(analysis.get("source") or "http"),
         "generic_initial_context": str(candidate.get("context") or ""),
-    }
-    if not mqtt_new_products_enabled(config):
-        product["mqtt_updates_enabled"] = "false"
-    products.append(product)
+    })
     save_config(config)
 
     result = {
@@ -8997,11 +9071,18 @@ def add_generic_product() -> Response:
         "generic_candidate": candidate,
     }
     update_state_for_product(product, result, None)
-    mqtt_auto_publish_new_product(config, product)
+    if edit_id:
+        mqtt_auto_publish_for_product(config, product)
+    else:
+        mqtt_auto_publish_new_product(config, product)
     with state_lock:
         state = load_state()
-        state.pop("generic_analysis", None)
-        save_state(state)
+        if (state.get("generic_analysis") or {}).get("token") == token:
+            state.pop("generic_analysis", None)
+            save_state(state)
+    if edit_id:
+        set_notice(f"Preisauswahl gespeichert: {title}")
+        return redirect(generic_edit_return_url(edit_return_to, edit_id, reopen=False))
     set_notice(f"Artikel erstellt: {title}")
     return redirect(url_for("index"))
 
