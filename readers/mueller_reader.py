@@ -219,7 +219,7 @@ def reader_url(url: str) -> str:
     return "https://r.jina.ai/http://" + normalize_mueller_url(url)
 
 
-def get_reader_markdown(url: str) -> str:
+def get_reader_markdown(url: str, *, plain_text: bool = False) -> str:
     target_url = reader_url(url)
     request = urllib.request.Request(
         target_url,
@@ -227,6 +227,7 @@ def get_reader_markdown(url: str) -> str:
             "accept": "text/plain,text/markdown,*/*",
             "accept-language": "de-DE,de;q=0.9,en;q=0.7",
             "user-agent": USER_AGENT_OVERRIDE or DESKTOP_USER_AGENT,
+            **({"X-Respond-With": "text"} if plain_text else {}),
         },
     )
     try:
@@ -235,18 +236,18 @@ def get_reader_markdown(url: str) -> str:
             return response.read().decode(charset, errors="replace")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
-        curl_result = get_reader_markdown_with_curl(target_url)
+        curl_result = get_reader_markdown_with_curl(target_url, plain_text=plain_text)
         if curl_result:
             return curl_result
         raise RuntimeError(f"Mueller Reader-Fehler {exc.code} bei {url}: {body[:300]}") from exc
     except urllib.error.URLError as exc:
-        curl_result = get_reader_markdown_with_curl(target_url)
+        curl_result = get_reader_markdown_with_curl(target_url, plain_text=plain_text)
         if curl_result:
             return curl_result
         raise RuntimeError(f"Mueller Reader nicht erreichbar bei {url}: {exc}") from exc
 
 
-def get_reader_markdown_with_curl(target_url: str) -> str:
+def get_reader_markdown_with_curl(target_url: str, *, plain_text: bool = False) -> str:
     curl = shutil.which("curl")
     if not curl:
         return ""
@@ -257,12 +258,14 @@ def get_reader_markdown_with_curl(target_url: str) -> str:
                 "-L",
                 "--silent",
                 "--show-error",
+                "--fail",
                 "--max-time",
                 "35",
                 "-H",
                 "accept: text/plain,text/markdown,*/*",
                 "-H",
                 "accept-language: de-DE,de;q=0.9,en;q=0.7",
+                *(["-H", "X-Respond-With: text"] if plain_text else []),
                 target_url,
             ],
             check=False,
@@ -274,7 +277,7 @@ def get_reader_markdown_with_curl(target_url: str) -> str:
         return ""
     if result.returncode != 0:
         return ""
-    if "Title:" not in result.stdout and "Markdown Content:" not in result.stdout:
+    if not plain_text and "Title:" not in result.stdout and "Markdown Content:" not in result.stdout:
         return ""
     return result.stdout
 
@@ -307,6 +310,10 @@ def parse_search_fallback(markdown: str, code: str, product_id: str, original_ur
         unit_price = None
         availability_items: list[str] = []
         for candidate in lines[index + 1 : index + 8]:
+            if generic_product_link_pattern.search(candidate):
+                break
+            if not price_line and re.match(r"^ab\s+\d", candidate, re.I):
+                break
             if not price_line and re.search(r"\d+(?:[.,]\d{2})?\s*€", candidate):
                 price_line = candidate
                 continue
@@ -373,6 +380,58 @@ def parse_search_fallback(markdown: str, code: str, product_id: str, original_ur
     raise RuntimeError(f"Kein Mueller-Preis im Reader-Fallback fuer {original_url} gefunden.")
 
 
+def parse_reader_detail(text: str, code: str, product: Dict[str, str], url: str) -> Dict[str, Any]:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    price = r"(\d+(?:\.\d{3})*,\d{2})\s*\u20ac"
+    article_label = re.compile(r"Artikelnr\.\s*(\w+)", re.I)
+    for index, line in enumerate(lines):
+        article = article_label.fullmatch(line)
+        if not article or article.group(1) != code:
+            continue
+        detail_lines = []
+        for candidate in lines[index + 1 : index + 21]:
+            if article_label.fullmatch(candidate) or candidate.startswith(("Lieferung", "Produktdetails")):
+                break
+            detail_lines.append(candidate)
+        details = "\n".join(detail_lines)
+        package = re.search(r"^Inhalt:\s*([^\n]+)", details, re.M | re.I)
+        old_pattern = rf"^UVP[ \t]*\n?[ \t]*{price}$"
+        old = re.search(old_pattern, details, re.M | re.I)
+        current = re.search(rf"^{price}$", re.sub(old_pattern, "", details, flags=re.M | re.I), re.M)
+        if not package or not current or index == 0:
+            continue
+        unit = re.search(rf"^({price}\s*/\s*[^\n]+)$", details, re.M)
+        current_price = german_price_value(current.group(1))
+        old_price = german_price_value(old.group(1)) if old else None
+        title = lines[index - 1]
+        unit_price = unit.group(1) if unit else None
+        return {
+            "id": product["id"],
+            "name": product.get("name") or title,
+            "title": title,
+            "article_number": code,
+            "provider_article_number": code,
+            "price": current_price,
+            "price_cents": cents(current_price),
+            "price_text": euro_text(current_price),
+            "currency": "EUR",
+            "old_price": old_price,
+            "old_price_cents": cents(old_price),
+            "old_price_text": euro_text(old_price),
+            "unit_price": unit_price,
+            **normalize_price_details(
+                package_size=package.group(1),
+                unit_price=unit_price,
+            ),
+            "available_service": "ONLINE",
+            "stock_level": None,
+            "market_id": "online",
+            "url": url,
+            "image_url": None,
+        }
+    raise RuntimeError(f"Kein eindeutiger Mueller-Variantenpreis fuer Artikel {code} gefunden.")
+
+
 def read_mueller_search_fallback(product: Dict[str, str], url: str, code: str) -> Dict[str, Any]:
     if not code:
         raise RuntimeError(f"Mueller Client-Challenge bei {url}. Keine Artikelnummer fuer Fallback gefunden.")
@@ -386,10 +445,15 @@ def read_mueller_product(product: Dict[str, str], _market: Dict[str, Any], _post
     if not url:
         raise RuntimeError("Mueller-Produkt braucht product_url.")
 
-    preferred_code = product.get("article_number") or article_number_from_url(url)
+    explicit_variant = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("itemId")
+    preferred_code = article_number_from_url(url) if explicit_variant else (
+        product.get("article_number") or article_number_from_url(url)
+    )
     try:
         raw_html = get_html(url)
     except MuellerBlockedError:
+        if explicit_variant:
+            return parse_reader_detail(get_reader_markdown(url, plain_text=True), preferred_code, product, url)
         return read_mueller_search_fallback(product, url, preferred_code)
     chunk = product_chunk(raw_html, preferred_code)
     json_ld = extract_json_ld(raw_html)
